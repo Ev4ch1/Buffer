@@ -58,6 +58,13 @@ The [guide](docs/GUIDE.md) covers every setting, Steam launch options, AI naming
 Install Visual Studio Build Tools (C++ workload and Windows SDK), then run `build.bat`. The exact flags are in the
 [guide](docs/GUIDE.md#build).
 
+## How it was made
+
+I came up with Buffer, decided how it should work and look, and tested it. Most of the C++ was written with Claude. I'm
+still learning C++, so deep Win32 fixes may take me a while to review, but bug reports and pull requests are welcome.
+
+So far it's only been tested on a laptop with Intel graphics. Reports from NVIDIA and AMD users are especially useful.
+
 ## License
 
 [MIT](LICENSE)
