@@ -65,6 +65,19 @@ std::string AttachmentUrl(const std::string& json) {
     return r;
 }
 
+// Plain words for a refused upload. Hosts often answer with a whole HTML error page: never show that.
+std::wstring HttpFailure(const std::wstring& target, DWORD status, const std::string& body) {
+    const std::wstring host = target == L"webhook" ? L"Discord" : target == L"catbox" ? L"Catbox" : L"Litterbox";
+    const std::wstring code = L" (HTTP " + std::to_wstring(status) + L")";
+    if (status >= 500) return host + L" had a server error" + code + L", try again later";
+    if (status == 429) return host + L" is getting too many uploads" + code + L", try again later";
+    if (status == 403) return host + L" blocked the upload" + code;
+    std::string why = TrimWs(body.substr(0, 120));
+    if (!why.empty() && why[0] == '<') why.clear();
+    for (auto& c : why) if (c == '\r' || c == '\n') c = ' ';
+    return L"upload failed" + code + (why.empty() ? L"" : L": " + W(why));
+}
+
 struct Upload {
     std::wstring file, target, webhook;
     HWND notify;
@@ -194,11 +207,7 @@ void Run(Upload u) {
         if (status == 200 && LooksLikeHttpsUrl(link)) { r->ok = true; r->url = W(link); }
         else if (status == 413) r->error = target == L"webhook" ? L"too big for this Discord server's upload limit" : L"the host refused the size";
         else if (status == 401 || status == 404) r->error = target == L"webhook" ? L"the webhook was deleted or is wrong (Settings > Sharing)" : L"upload refused (HTTP " + std::to_wstring(status) + L")";
-        else {
-            std::string why = TrimWs(body.substr(0, 120));
-            for (auto& c : why) if (c == '\r' || c == '\n') c = ' ';
-            r->error = L"upload failed (HTTP " + std::to_wstring(status) + L")" + (why.empty() ? L"" : L": " + W(why));
-        }
+        else r->error = HttpFailure(target, status, body);
     } else {
         r->error = err;
     }
