@@ -60,10 +60,9 @@ Install Visual Studio Build Tools (C++ workload and Windows SDK), then run `buil
 
 ## How it was made
 
-I came up with Buffer, decided how it should work and look, and tested it. Most of the C++ was written with Claude. I'm
-still learning C++, so deep Win32 fixes may take me a while to review, but bug reports and pull requests are welcome.
+Buffer was made heavily with Claude, which wrote most of the code.
 
-So far it's only been tested on a laptop with Intel graphics. Reports from NVIDIA and AMD users are especially useful.
+Tested on two Windows laptops: one with Intel graphics and an ASUS TUF Gaming laptop.
 
 ## License
 
