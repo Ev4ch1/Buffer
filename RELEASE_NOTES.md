@@ -1,3 +1,32 @@
+# Buffer v1.0.1
+
+Fixes AI naming with OpenRouter, and shows what the AI is doing.
+
+## Fixed
+
+* AI naming with OpenRouter: the default model in v1.0.0 was retired by OpenRouter, so clips kept their date names.
+  The new default is `google/gemini-3.5-flash-lite`, and **Test Setup** now also checks that the model is available.
+* The Clip Gallery shows the names the AI gives your clips.
+* Quick Trim keeps working when the AI renames the clip you have open.
+* A failed upload to a link host shows a plain message.
+
+## New
+
+* **Live AI progress**: gallery cards and Quick Trim show each step while a clip is being named. The bar is an
+  estimate while waiting for the provider.
+* **AI details** for each clip: game, level, what happens, best moment, title ideas to copy, tags, model, time, tokens,
+  and cost when the provider reports it.
+* Stop a run, try again after a failure (with the reason), or run the AI on older clips.
+* A popup with the new name, or why naming failed.
+* A **Model** box in Settings > Sharing & AI. Leave it empty for the recommended model.
+
+## Updating
+
+Close Buffer, then replace **both** `Buffer.exe` and `ai_worker.py`. If you used Install to Windows, run the new
+`Buffer.exe` and press **Settings > Install to Windows** again; your installed settings are kept.
+
+---
+
 # Buffer v1.0.0
 
 The first public release: a replay buffer for Windows in one statically linked, sub-1 MB `Buffer.exe`

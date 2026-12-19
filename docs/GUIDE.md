@@ -46,7 +46,7 @@ Alt+F9  ──▶ the same encoded packets (pointers) ──▶ low-priority wri
   well with a very low-alpha TON 618 blue glow along the header and bottom edge (dark-ink grid on Light, neutral
   glow on Mono). Settings carries the same grid in its sidebar and the glow along its top edges. It follows Dark,
   Light and Mono. Drag it by the header (Aero Snap moves it; it has a fixed size). It shows:
-  * the TON 618 logo, **Buffer v1.0.0** (a **● REC 12:34** badge while recording), and the encoder line
+  * the TON 618 logo, **Buffer v1.0.1** (a **● REC 12:34** badge while recording), and the encoder line
     (`Intel Quick Sync · 720p60 · 6.0 Mbps`, plus `3 audio tracks` when on);
   * the status card: the **● Background Recording ❚❚** badge (slow breathing halo while capturing; click to **pause**,
     click **● Background Recording Paused ▶** to resume; also Waiting for game and Capture error), `buffered / window` time and a buffer meter;
@@ -323,7 +323,7 @@ edit it: everything, including AI Integration and sharing, is in Settings.
 | `ai_custom_prompt` | `""` | Extra instructions for the `custom` preset (up to 400 characters). |
 | `ai_generate_upload_pack` | true | Also write `<clip>_youtube.txt` (3 titles, description + hashtags, tags). Always on with the `youtube` preset. |
 | `ai_chapters_on_recording` | false | Write `<recording>_chapters.txt` for Normal Recordings. |
-| `ai_model` | `""` | Model id; empty = the provider's default (`google/gemini-2.5-flash`, `gemini-2.5-flash`, `gemma3:4b`). |
+| `ai_model` | `""` | Model id; empty = the provider's default (`google/gemini-3.5-flash-lite`, `gemini-2.5-flash`, `gemma3:4b`). |
 | `ai_key_dpapi` | `""` | The API key, encrypted with Windows DPAPI for your user account (only you, on this PC, can decrypt it). Set it in Settings. |
 | `share_target` | `litterbox` | Where **Share Full Quality (Link)** uploads: `litterbox` (72 h, ≤ 1 GB), `catbox` (long-term, ≤ 200 MB) or `webhook`. |
 | `share_consent` | false | Set once you accept the first-time sharing dialog. |
@@ -383,6 +383,22 @@ PowerShell needed.
    FFmpeg is missing, **Install Python & FFmpeg** opens PowerShell with `winget install -e --id Python.Python.3.12`
    and `winget install -e --id Gyan.FFmpeg` (it asks first; the packages' license agreements are accepted with winget's `--accept-package-agreements`).
 
+7. **Model**: leave it empty for the recommended one, or type any model id from your provider that accepts images.
+
+**Following it.** You can see what the AI is doing:
+
+* **Clip Gallery**: a card shows the current step, the seconds so far and a progress bar while its clip is being
+  analysed. The **robot button** opens the details: each step while it runs (with **Stop**), then the game, level,
+  what happens, the best moment, title ideas (click one to copy it), tags, the model, time, tokens and cost (when
+  the provider reports them). If it failed it says why, with **Try again**. On a clip without details,
+  **Run AI on this clip** starts it by hand, also for older clips.
+* The **AI pill** at the top of the gallery says whether the AI is off, on, working or failed, and opens the list
+  of this session's jobs.
+* **Quick Trim** shows the same steps in its status line, and follows the clip when it is renamed.
+* A **popup** says what a new clip was named, or why it wasn't (with the save popup on).
+
+The bar is an estimate while waiting for the provider: it doesn't report real progress.
+
 How it runs: after each save Buffer starts `python -I ai_worker.py "<clip>"` hidden, at below-normal priority.
 The decrypted key and the settings are passed **only in that child process's environment block**
 (`BUFFER_AI_KEY`, `BUFFER_AI_PROVIDER`, `BUFFER_AI_PRESET`, …), never on its command line, so other programs
@@ -392,7 +408,7 @@ request, and writes, next to the video:
 
 | file | contents |
 |---|---|
-| `<name>.json` | game, level/map, event, one-line summary, `highlight_sec`, provider/model, and any `bookmarks` |
+| `<name>.json` | game, level/map, event, one-line summary, `highlight_sec`, provider/model, time, tokens and cost, and any `bookmarks` |
 | `<name>_youtube.txt` | upload pack (when on) |
 | `<name>_notes.md` | Bug Report / Tutorial Notes preset |
 | `<name>_chapters.txt` | recordings with auto-chapters on |

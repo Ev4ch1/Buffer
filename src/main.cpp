@@ -59,16 +59,36 @@ const wchar_t* const kHiddenClass = L"BufferHidden";
 Config g_look;
 bool g_lookPreview = false;
 const Config& Look() { return g_lookPreview ? g_look : g_cfg; }
-constexpr UINT WM_LOOKREVERT = WM_APP + 12, WM_OPENGALLERY = WM_APP + 13;
+constexpr UINT WM_LOOKREVERT = WM_APP + 12, WM_OPENGALLERY = WM_APP + 13, WM_AICHANGED = WM_APP + 14;
 HWND g_gallery = nullptr;        // Clip Gallery (created on demand, destroyed on close)
 
 void OnTrimClosed() { g_trim = nullptr; }
 
-void OpenClip(const std::wstring& path, TrimAction action = TrimAction::None) {   // main thread
+void OpenClip(const std::wstring& asked, TrimAction action = TrimAction::None) {   // main thread
+    const std::wstring path = AiCurrentPath(asked);   // the AI may have renamed it since it was saved
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) { Log("Open clip: %s is gone", Narrow(path).c_str()); return; }
     if (g_trim) DestroyWindow(g_trim);       // one at a time: the newest clip replaces the old window
     g_trim = OpenTrimWindow(g_inst, g_cfg, path, OnTrimClosed, action);
     if (!g_trim) ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    AiJob j;
+    if (g_trim && AiJobFor(path, j) && j.Running()) TrimAiChanged(g_trim, j);
+}
+
+// An AI job moved on (ai.cpp): the open windows follow it; when it ends by itself a popup says how it went.
+void OnAiChanged(int id, bool ended) {
+    AiJob j;
+    if (!AiJobById(id, j)) return;
+    if (j.clip != j.origin) { std::lock_guard<std::mutex> l(g_lastMx); g_lastClip = AiCurrentPath(g_lastClip); }
+    if (g_trim) TrimAiChanged(g_trim, j);
+    if (g_gallery) RefreshGallery(g_gallery);
+    if (!ended || j.manual || !g_cfg.save_overlay || j.stage == AiStage::Cancelled) return;
+    ToastInfo t;
+    t.ok = j.stage == AiStage::Done;
+    t.accent = AccentColorRef(g_cfg);
+    t.title = t.ok ? L"AI named your clip" : L"AI couldn't name your clip";
+    t.detail = t.ok ? j.title : j.error;
+    t.duration = t.ok ? 3.0 : 5.0;
+    if (!t.detail.empty()) ShowSaveToast(t);
 }
 
 std::wstring NewestClip() {
@@ -775,6 +795,10 @@ void GalleryLook(Config& c) {
     c.dark_mode = Look().dark_mode;
     c.accent_color = Look().accent_color;
 }
+void GalleryRunAi(const std::wstring& clip, bool recording) {   // off the UI thread: the first run looks for Python
+    std::thread([c = g_cfg, clip, recording] { RunAiIntegration(c, clip, recording, true); }).detach();
+}
+void GalleryAiSettings() { OpenSettings(); if (g_settings) ShowSettingsPage(g_settings, 3); }
 void GalleryClosed() { g_gallery = nullptr; Log("Clip Gallery closed (UI resources released)"); }
 void OpenGalleryWindow() {
     if (g_gallery) {
@@ -787,6 +811,8 @@ void OpenGalleryWindow() {
     gh.openClip = HubOpenClip;
     gh.discordClip = HubDiscordClip;
     gh.shareClip = HubShareClip;
+    gh.runAi = GalleryRunAi;
+    gh.aiSettings = GalleryAiSettings;
     gh.closed = GalleryClosed;
     g_gallery = OpenGallery(g_inst, gh);
 }
@@ -984,6 +1010,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_INSTALLREQ: DoInstall(); return 0;
         case WM_OPENGALLERY: OpenGalleryWindow(); return 0;
+        case WM_AICHANGED: OnAiChanged((int)wp, lp != 0); return 0;
         case WM_UNINSTALLREQ: DoUninstall(g_settings ? g_settings : g_hub); return 0;
         case WM_WRAPEXIT:
             Log("Wrapped game exited (code %lu): shutting down", (DWORD)wp);
@@ -1383,6 +1410,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     RegisterClassW(&wc);
     g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Buffer", 0, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
     MakeIcons();
+    SetAiNotify(g_hwnd, WM_AICHANGED);
     SetVideoPauseCallback(OnPauseChanged);
     SetVideoLostCallback(OnVideoLost);
 

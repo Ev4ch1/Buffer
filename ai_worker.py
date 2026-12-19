@@ -46,7 +46,7 @@ from datetime import datetime
 
 # ---------------------------------------------------------------- settings
 DEFAULT_MODELS = {
-    "openrouter": "google/gemini-2.5-flash",   # any OpenRouter model that accepts images
+    "openrouter": "google/gemini-3.5-flash-lite",   # any OpenRouter model that accepts images
     "gemini": "gemini-2.5-flash",              # Google AI Studio key; has a free tier
     "ollama": "gemma3:4b",                     # any local vision model: `ollama pull gemma3:4b`
 }
@@ -75,7 +75,48 @@ def log(msg):
             f.write(line + "\n")
     except OSError:
         pass
-    print(line, file=sys.stderr)
+    try:
+        print(line, file=sys.stderr)
+    except (OSError, ValueError):   # Buffer closed meanwhile: finish the job anyway
+        pass
+
+
+def emit(*parts):
+    """One progress line for Buffer, which shows it in the gallery and Quick Trim: "@" + tab-separated UTF-8 fields.
+        @step <frames|asking|writing|renaming> <percent> <text>    @model <id>    @named <new path>
+        @ok <title>    @fail <reason>
+    """
+    if not os.environ.get("BUFFER_AI_PROGRESS"):
+        return
+    line = "@" + "\t".join(re.sub(r"[\t\r\n]+", " ", str(p)) for p in parts) + "\n"
+    try:
+        sys.stdout.buffer.write(line.encode("utf-8"))
+        sys.stdout.buffer.flush()
+    except (OSError, ValueError):
+        pass
+
+
+class WorkerError(Exception):
+    """Why a clip could not be analysed, in words for the player."""
+
+
+PROVIDER_NAMES = {"openrouter": "OpenRouter", "gemini": "Google Gemini", "ollama": "Ollama"}
+
+
+def http_failure(s, status, payload):
+    name, detail = PROVIDER_NAMES[s["provider"]], error_text(payload)
+    log("%s HTTP %d: %s" % (name, status, detail))
+    if status in (401, 403):
+        return WorkerError("%s didn't accept the API key (HTTP %d)" % (name, status))
+    if status == 402:
+        return WorkerError("%s says this key is out of credit (HTTP 402)" % name)
+    if status == 404:
+        return WorkerError("The model %s isn't available on %s (HTTP 404)" % (s["model"], name))
+    if status == 429:
+        return WorkerError("%s is limiting requests right now (HTTP 429). Try again in a minute" % name)
+    if status >= 500:
+        return WorkerError("%s had a server error (HTTP %d). Try again later" % (name, status))
+    return WorkerError("%s refused the request (HTTP %d): %s" % (name, status, detail[:120]))
 
 
 def flag(name, default=False):
@@ -207,7 +248,9 @@ def extract_frame(clip, ffmpeg, t):
 
 def extract_frames(clip, ffmpeg, duration, n):
     frames = []
-    for t in sample_times(duration, n):
+    times = sample_times(duration, n)
+    for i, t in enumerate(times):
+        emit("step", "frames", 5 + 30 * i // len(times), "Grabbing frame %d of %d" % (i + 1, len(times)))
         jpeg = extract_frame(clip, ffmpeg, t)
         if jpeg:
             frames.append((t, jpeg))
@@ -247,7 +290,7 @@ def error_text(payload):
 
 
 def ask_model(s, frames, sysp):
-    """The model's raw text answer, or None."""
+    """(the model's raw text answer, {"tokens_in", "tokens_out", "cost_usd"} as far as the provider says)."""
     labels = ["Frame %d at %.1f s" % (i + 1, t) for i, (t, _) in enumerate(frames)]
     b64 = [base64.b64encode(j).decode("ascii") for _, j in frames]
     ask = "Analyse these frames and answer with the JSON object only."
@@ -267,9 +310,9 @@ def ask_model(s, frames, sysp):
                 "max_tokens": max_tokens,
             }, {"Authorization": "Bearer " + s["key"], "X-Title": "Buffer AI Integration"})
             if status != 200:
-                log("OpenRouter HTTP %d: %s" % (status, error_text(data)))
-                return None
-            return data["choices"][0]["message"]["content"]
+                raise http_failure(s, status, data)
+            u = data.get("usage") or {}
+            return data["choices"][0]["message"]["content"], usage_of(u.get("prompt_tokens"), u.get("completion_tokens"), u.get("cost"))
         if p == "gemini":
             parts = [{"text": ask}]
             for label, img in zip(labels, b64):
@@ -280,9 +323,10 @@ def ask_model(s, frames, sysp):
                 "generationConfig": {"responseMimeType": "application/json", "temperature": 0.6, "maxOutputTokens": max_tokens},
             }, {"x-goog-api-key": s["key"]})
             if status != 200:
-                log("Gemini HTTP %d: %s" % (status, error_text(data)))
-                return None
-            return "".join(part.get("text", "") for part in data["candidates"][0]["content"]["parts"])
+                raise http_failure(s, status, data)
+            u = data.get("usageMetadata") or {}
+            return ("".join(part.get("text", "") for part in data["candidates"][0]["content"]["parts"]),
+                    usage_of(u.get("promptTokenCount"), u.get("candidatesTokenCount")))
         # ollama: local, no key
         status, data = http_json(OLLAMA_URL + "/api/chat", {
             "model": s["model"],
@@ -295,14 +339,21 @@ def ask_model(s, frames, sysp):
             "options": {"temperature": 0.6},
         }, timeout=OLLAMA_TIMEOUT_S)
         if status != 200:
-            log("Ollama HTTP %d: %s" % (status, error_text(data)))
-            return None
-        return data["message"]["content"]
+            raise http_failure(s, status, data)
+        return data["message"]["content"], usage_of(data.get("prompt_eval_count"), data.get("eval_count"))
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         log("%s request failed: %s" % (p, e))
-    except (KeyError, IndexError, TypeError) as e:
+        if p == "ollama":
+            raise WorkerError("Ollama isn't answering on this PC. Is it running?")
+        raise WorkerError("Couldn't reach %s. Check your internet connection" % PROVIDER_NAMES[p])
+    except (KeyError, IndexError, TypeError, AttributeError) as e:
         log("Unexpected %s reply (%s)" % (p, e))
-    return None
+        raise WorkerError("%s sent an answer Buffer couldn't read. Try again" % PROVIDER_NAMES[p])
+
+
+def usage_of(tokens_in, tokens_out, cost=None):
+    u = {"tokens_in": number(tokens_in), "tokens_out": number(tokens_out), "cost_usd": number(cost)}
+    return {k: (v if k == "cost_usd" else int(v)) for k, v in u.items() if v is not None}
 
 
 def parse_json(content):
@@ -407,6 +458,9 @@ def new_stem(s, f, clip):
         event = sanitize(f["event"], 24) or "Clip"
     parts = [game] + ([level] if level and level.lower() != game.lower() else []) + [event, clip_timestamp(clip)]
     stem = "_".join(parts)
+    made = re.search(r"_(trim|discord)\b", os.path.basename(clip))   # a cut or shrunk copy stays recognisable
+    if made:
+        stem += "_" + made.group(1)
     return "Clip_" + stem if stem.split("_")[0].upper() in RESERVED else stem
 
 
@@ -506,7 +560,7 @@ def unique_stem(folder, stem, suffixes):
 
 def rename_with_retry(src, dst):
     """Rename, retrying while another program (e.g. Quick Trim) still has the clip open."""
-    deadline = time.time() + RENAME_RETRY_S
+    deadline, told = time.time() + RENAME_RETRY_S, False
     while True:
         try:
             os.rename(src, dst)
@@ -514,6 +568,9 @@ def rename_with_retry(src, dst):
         except PermissionError:
             if time.time() >= deadline:
                 return False
+            if not told:
+                emit("step", "renaming", 95, "Waiting for the clip to be closed, then renaming it")
+                told = True
             time.sleep(2)
         except OSError as e:
             log("Rename failed: %s" % e)
@@ -531,6 +588,11 @@ def self_test(s):
         if p == "openrouter":
             status, data = http_json("https://openrouter.ai/api/v1/key", headers={"Authorization": "Bearer " + s["key"]}, timeout=20)
             if status == 200:
+                # A good key is not enough: models get retired. The list is public, so no key is sent.
+                status, data = http_json("https://openrouter.ai/api/v1/models", timeout=20)
+                ids = [m.get("id") for m in data.get("data", [])] if status == 200 and isinstance(data, dict) else []
+                if ids and s["model"] not in ids:
+                    return "ERR %s key works, but the model %s is no longer available" % (name, s["model"])
                 return "OK %s key accepted (model %s)" % (name, s["model"])
             return "ERR %s rejected the key (HTTP %d): %s" % (name, status, error_text(data)[:120])
         if p == "gemini":
@@ -555,6 +617,19 @@ def self_test(s):
 
 # ---------------------------------------------------------------- main
 def main(argv):
+    try:
+        return process(argv)
+    except WorkerError as e:
+        log("Failed: %s" % e)
+        emit("fail", e)
+        return 1
+    except Exception as e:   # never leave Buffer waiting without a reason
+        log("Unexpected error: %s: %s" % (type(e).__name__, e))
+        emit("fail", "The AI script hit an unexpected error (%s). See ai_worker.log" % type(e).__name__)
+        return 1
+
+
+def process(argv):
     s = settings()
     if len(argv) >= 2 and argv[1] == "--test":
         print(self_test(s))
@@ -564,25 +639,30 @@ def main(argv):
         return 2
     clip = os.path.abspath(argv[1].strip('"'))
     if not os.path.isfile(clip):
-        log("Clip not found: %s" % clip)
-        return 1
+        raise WorkerError("The clip is gone (moved, renamed or deleted)")
     if s["provider"] != "ollama" and not s["key"]:
-        log("No API key for %s; leaving %s as it is" % (s["provider"], os.path.basename(clip)))
-        return 1
+        raise WorkerError("No API key saved for %s" % PROVIDER_NAMES[s["provider"]])
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
-        log("ffmpeg was not found on PATH (or FFMPEG_PATH); leaving %s as it is" % os.path.basename(clip))
-        return 1
+        raise WorkerError("FFmpeg wasn't found. Run Test Setup in Settings")
+    emit("model", s["model"])
+    emit("step", "frames", 2, "Opening the clip")
 
     duration = probe_duration(clip, ffmpeg)
     frames = extract_frames(clip, ffmpeg, duration, RECORDING_FRAMES if s["recording"] else CLIP_FRAMES)
     if not frames:
-        return 1
+        raise WorkerError("FFmpeg couldn't read any frame from this clip")
     t0 = time.time()
-    obj = parse_json(ask_model(s, frames, build_prompt(s, duration)))
+    emit("step", "asking", 40, "Sent %d frame%s to %s, waiting for the answer" % (len(frames), "" if len(frames) == 1 else "s",
+                                                                          PROVIDER_NAMES[s["provider"]]))
+    content, usage = ask_model(s, frames, build_prompt(s, duration))
+    obj = parse_json(content)
     if not obj:
-        return 1
+        raise WorkerError("The model's answer wasn't usable. Try again, or pick another model")
+    ai_seconds = round(time.time() - t0, 1)
+    emit("step", "writing", 88, "Writing the name and details")
     f = read_answer(s, obj, duration)
+    title = " \u00b7 ".join(x for x in (f["game_name"], f["level_or_map"], f["event"]) if x)
     log("%s: %s / %s / %s via %s/%s, %d frames, %.1f s" % (os.path.basename(clip), f["game_name"], f["level_or_map"] or "-",
                                                          f["event"], s["provider"], s["model"], len(frames), time.time() - t0))
 
@@ -606,7 +686,11 @@ def main(argv):
         "preset": s["preset"],
         "frames_sec": [t for t, _ in frames],
         "analyzed_at": datetime.now().isoformat(timespec="seconds"),
+        "ai_seconds": ai_seconds,
     })
+    for k in ("tokens_in", "tokens_out", "cost_usd"):   # this run's, never a previous one's
+        meta.pop(k, None)
+    meta.update(usage)
     written = {".json": True}
     if s["upload_pack"] and (f.get("youtube_titles") or f.get("tags")):
         written["_youtube.txt"] = write_text(os.path.join(folder, old_stem + "_youtube.txt"), youtube_text(f))
@@ -626,11 +710,19 @@ def main(argv):
     # 2) rename the video, then its sidecars (recordings only when asked)
     if s["recording"] and not s["rename_recording"]:
         log("Saved %s" % ", ".join(old_stem + x for x in suffixes))
+        emit("ok", title)
         return 0
-    stem = unique_stem(folder, new_stem(s, f, clip), [".mp4"] + suffixes)
+    want = new_stem(s, f, clip)
+    if re.fullmatch(re.escape(want) + r"(?: \(\d+\))?", old_stem):   # analysed again, same name
+        log("Saved %s" % ", ".join(old_stem + x for x in suffixes))
+        emit("ok", title)
+        return 0
+    stem = unique_stem(folder, want, [".mp4"] + suffixes)
+    emit("step", "renaming", 95, "Renaming the clip")
     target = os.path.join(folder, stem + ".mp4")
     if not rename_with_retry(clip, target):
         log("%s is still in use after %d s; kept its name" % (base, RENAME_RETRY_S))
+        emit("ok", title + " (file name kept: the clip was in use)")
         return 0
     for sfx in suffixes:
         try:
@@ -645,6 +737,8 @@ def main(argv):
     except OSError as e:
         log("Could not update %s.json: %s" % (stem, e))
     log("Saved %s" % ", ".join(stem + x for x in [".mp4"] + suffixes))
+    emit("named", target)
+    emit("ok", title)
     return 0
 
 

@@ -34,7 +34,7 @@ enum {
     IDC_SWATCH0 = 300,   // .. +kSwatches-1
     IDC_THEME0 = 340,    // Dark, Light, Mono
     IDC_AIENABLE = 360, IDC_AIPROVIDER, IDC_AIMODE, IDC_AIPROMPT, IDC_AIKEY, IDC_AIFORGET, IDC_AIPACK, IDC_AICHAPTERS, IDC_AITEST, IDC_AIDEPS,
-    IDC_AIEXTRAS, IDC_ADVAUDIO,
+    IDC_AIEXTRAS, IDC_ADVAUDIO, IDC_AIMODEL,
     IDC_INSTALL = 380, IDC_UNINSTALL,
     IDC_SHARETARGET = 390, IDC_WEBHOOK, IDC_WEBHOOKCLEAR,
     IDC_OUTDEV = 400, IDC_MICDEV, IDC_MONOMIC, IDC_BYGAME, IDC_STOPONEXIT,
@@ -398,7 +398,7 @@ HWND Seconds(HWND p, State* st, int id, int x, int y, int value) {   // clip len
 int Pos(HWND w, int id) { return (int)SendDlgItemMessageW(w, id, TBM_GETPOS, 0, 0); }
 bool On(State* st, int id) { return st->toggles[id]; }
 bool IsEditBox(int id) {
-    return id == IDC_AIPROMPT || id == IDC_AIKEY || id == IDC_WEBHOOK || id == IDC_CLIP1SEC || id == IDC_CLIP2SEC || id == IDC_CLIP3SEC;
+    return id == IDC_AIPROMPT || id == IDC_AIMODEL || id == IDC_AIKEY || id == IDC_WEBHOOK || id == IDC_CLIP1SEC || id == IDC_CLIP2SEC || id == IDC_CLIP3SEC;
 }
 
 std::wstring ValueText(HWND w, int id) {
@@ -921,9 +921,12 @@ void Build(HWND w, State* st) {
     HWND prompt = Add(w, st, WC_EDITW, c.ai_custom_prompt.c_str(), WS_TABSTOP | ES_AUTOHSCROLL, 322, 435, 226, 20, IDC_AIPROMPT);
     SendMessageW(prompt, EM_SETCUEBANNER, TRUE, (LPARAM)L"e.g. name the boss and the attack that hit me");
     SendMessageW(prompt, EM_SETLIMITTEXT, 400, 0);
-    L(st, 232, 466, 330, L"Auto-naming: Game_Map_Event_date.mp4 instead of a timestamp.", Sub, 0, 18);
-    L(st, 232, 486, 330, L"Highlight markers: the best moment shows as a pip in Quick Trim.", Sub, 0, 18);
-    L(st, 232, 506, 330, L"Notes: the Bug Report preset also writes <clip>_notes.md.", Sub, 0, 18);
+    L(st, 232, 470, 70, L"Model");
+    HWND model = Add(w, st, WC_EDITW, c.ai_model.c_str(), WS_TABSTOP | ES_AUTOHSCROLL, 322, 469, 226, 20, IDC_AIMODEL);
+    SendMessageW(model, EM_SETCUEBANNER, TRUE, (LPARAM)L"empty = recommended");
+    SendMessageW(model, EM_SETLIMITTEXT, 120, 0);
+    L(st, 232, 498, 330, L"Any model id from your provider that accepts images.", Sub, 0, 18);
+    L(st, 232, 518, 330, L"Progress and results: the robot button in the Clip Gallery.", Sub, 0, 18);
     Toggle(w, st, IDC_AIPACK, 580, 398, 290, L"YouTube & Shorts upload pack", c.ai_generate_upload_pack);
     L(st, 630, 422, 240, L"3 titles, a description and tags in _youtube.txt", Sub, 0, 18);
     Toggle(w, st, IDC_AICHAPTERS, 580, 452, 290, L"Chapters for recordings", c.ai_chapters_on_recording);
@@ -963,6 +966,8 @@ void StartAiTest(HWND w, State* st) {
     wchar_t buf[513] = {};
     GetDlgItemTextW(w, IDC_AIPROMPT, buf, 401);
     c.ai_custom_prompt = buf;
+    GetDlgItemTextW(w, IDC_AIMODEL, buf, 121);
+    c.ai_model = buf;
     GetDlgItemTextW(w, IDC_AIKEY, buf, 513);
     std::wstring key = buf;
     SecureZeroMemory(buf, sizeof buf);
@@ -1111,6 +1116,10 @@ bool Collect(HWND w, State* st, Config& n) {
     wchar_t buf[513] = {};
     GetDlgItemTextW(w, IDC_AIPROMPT, buf, 401);
     n.ai_custom_prompt = buf;
+    GetDlgItemTextW(w, IDC_AIMODEL, buf, 121);
+    n.ai_model = buf;
+    while (!n.ai_model.empty() && iswspace(n.ai_model.back())) n.ai_model.pop_back();
+    while (!n.ai_model.empty() && iswspace(n.ai_model.front())) n.ai_model.erase(0, 1);
     GetDlgItemTextW(w, IDC_AIKEY, buf, 513);
     std::wstring key = buf;
     SecureZeroMemory(buf, sizeof buf);
@@ -1635,6 +1644,7 @@ LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 for (auto& it : st->items) if (it.h == (HWND)lp) { RECT r = Px({ it.dip.left - 8, it.dip.top - 6, it.dip.right + 6, it.dip.bottom + 6 }, st->dpi); InvalidateRect(w, &r, FALSE); }
                 return 0;
             }
+            if (id == IDC_AIPROVIDER && HIWORD(wp) == CBN_SELCHANGE) SetDlgItemTextW(w, IDC_AIMODEL, L"");   // ids differ per provider
             if ((id == IDC_AIPROVIDER || id == IDC_AIMODE || id == IDC_SHARETARGET) && HIWORD(wp) == CBN_SELCHANGE) { UpdateEnabled(w, st); UpdateAiTexts(w, st); return 0; }
             if (id == IDC_CORNER && HIWORD(wp) == CBN_SELCHANGE) { InvalidatePreview(w, st); return 0; }
             switch (id) {
@@ -1758,6 +1768,8 @@ LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 }  // namespace
+
+void ShowSettingsPage(HWND w, int page) { if (State* st = St(w)) ShowPage(w, st, page); }
 
 HWND OpenSettingsWindow(HINSTANCE inst, const Config& current, void (*onSave)(const Config&), void (*onClosed)(), void (*onLook)(const Config&)) {
     static bool registered = false;

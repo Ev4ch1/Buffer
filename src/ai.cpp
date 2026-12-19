@@ -9,6 +9,9 @@
 #include "replay.h"
 #include <wincrypt.h>
 #include <shlobj.h>
+#include <algorithm>
+#include <cmath>
+#include <map>
 #include <mutex>
 #pragma comment(lib, "crypt32.lib")
 
@@ -166,6 +169,7 @@ std::wstring ChildEnv(const Config& cfg, const std::wstring& key, const std::wst
         block += k; block += L'='; block += clean; block.push_back(L'\0');
     };
     add(L"PATH", path);
+    add(L"BUFFER_AI_PROGRESS", L"1");
     add(L"BUFFER_AI_KIND", kind);
     add(L"BUFFER_AI_PROVIDER", cfg.ai_provider);
     add(L"BUFFER_AI_PRESET", cfg.ai_preset);
@@ -180,7 +184,212 @@ std::wstring ChildEnv(const Config& cfg, const std::wstring& key, const std::wst
     return block;
 }
 
+// ---- jobs. ai_worker.py reports each step on its stdout (see emit() there); a small thread per job reads it.
+struct AiReg {
+    std::mutex m;
+    std::vector<AiJob> jobs;                       // oldest first
+    std::map<int, HANDLE> procs;                   // job objects of running workers, for Cancel
+    std::map<std::wstring, std::wstring> renamed;
+    int next = 1;
+    HWND notify = nullptr;
+    UINT msg = 0;
+};
+AiReg& Reg() { static AiReg* r = new AiReg; return *r; }   // never destroyed: reader threads may outlive main
+
+template <class F> void Change(int id, F f) {
+    AiReg& r = Reg();
+    std::lock_guard<std::mutex> l(r.m);
+    for (auto& j : r.jobs) {
+        if (j.id != id || !j.Running()) continue;
+        const AiStage was = j.stage;
+        f(j);
+        const ULONGLONG now = GetTickCount64();
+        if (j.stage != was) j.stageAt = now;
+        if (!j.Running()) j.ended = now;
+        if (r.notify) PostMessageW(r.notify, r.msg, id, j.Running() ? 0 : 1);
+    }
+}
+void Fail(int id, const std::wstring& why) {
+    bool changed = false;   // a job that already ended keeps its own reason
+    Change(id, [&](AiJob& j) { j.stage = AiStage::Failed; j.error = why; changed = true; });
+    if (changed) Log("AI Integration: job %d failed: %s", id, Narrow(why).c_str());
+}
+
+void OnWorkerLine(int id, const std::string& line) {
+    if (line.empty() || line[0] != '@') return;
+    std::vector<std::wstring> f;
+    const std::wstring w = FromUtf8(line.substr(1));
+    for (size_t p = 0;;) {
+        const size_t e = w.find(L'\t', p);
+        f.push_back(w.substr(p, e == std::wstring::npos ? e : e - p));
+        if (e == std::wstring::npos) break;
+        p = e + 1;
+    }
+    if (f[0] == L"fail" && f.size() > 1) { Fail(id, f[1]); return; }
+    if (f[0] == L"ok" && f.size() > 1) Log("AI Integration: job %d done: %s", id, Narrow(f[1]).c_str());
+    Change(id, [&](AiJob& j) {
+        if (f[0] == L"model" && f.size() > 1) j.model = f[1];
+        else if (f[0] == L"step" && f.size() > 3) {
+            j.stage = f[1] == L"asking" ? AiStage::Asking : f[1] == L"writing" ? AiStage::Writing : f[1] == L"renaming" ? AiStage::Renaming : AiStage::Frames;
+            j.percent = (float)_wtoi(f[2].c_str());
+            j.note = f[3];
+        } else if (f[0] == L"named" && f.size() > 1) {
+            Reg().renamed[j.clip] = f[1];
+            Reg().renamed.erase(f[1]);   // back to an earlier name: no loop
+            j.clip = f[1];
+        } else if (f[0] == L"ok" && f.size() > 1) { j.title = f[1]; j.stage = AiStage::Done; }
+    });
+}
+
+void ReadWorker(int id, HANDLE rd, HANDLE proc, HANDLE job) {
+    std::string line;
+    char buf[2048];
+    auto drain = [&] {
+        DWORD avail = 0, n = 0;
+        while (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail && ReadFile(rd, buf, std::min<DWORD>(avail, sizeof buf), &n, nullptr) && n)
+            for (DWORD i = 0; i < n; i++) {
+                if (buf[i] == '\n') { while (!line.empty() && line.back() == '\r') line.pop_back(); OnWorkerLine(id, line); line.clear(); }
+                else if (line.size() < 8192) line += buf[i];
+            }
+    };
+    while (WaitForSingleObject(proc, 60) == WAIT_TIMEOUT) drain();
+    drain();
+    DWORD code = 0;
+    GetExitCodeProcess(proc, &code);
+    { std::lock_guard<std::mutex> l(Reg().m); Reg().procs.erase(id); }
+    CloseHandle(job);
+    CloseHandle(proc);
+    CloseHandle(rd);
+    if (code == 0) Change(id, [](AiJob& j) { j.stage = AiStage::Done; });   // an older ai_worker.py reports nothing
+    else Fail(id, L"The AI script stopped early (exit code " + std::to_wstring(code) + L"). See ai_worker.log");   // no-op if it said why
+}
+
+// ---- the sidecar (our own flat JSON: strings, numbers, lists of strings)
+size_t JsonValue(const std::string& s, const char* key) {   // position of the value, npos if missing
+    const std::string k = std::string("\"") + key + "\"";
+    for (size_t p = 0; (p = s.find(k, p)) != std::string::npos; p += k.size()) {
+        size_t q = p + k.size();
+        while (q < s.size() && isspace((unsigned char)s[q])) q++;
+        if (q >= s.size() || s[q] != ':') continue;   // the same word as a value
+        for (q++; q < s.size() && isspace((unsigned char)s[q]);) q++;
+        return q < s.size() ? q : std::string::npos;
+    }
+    return std::string::npos;
+}
+std::wstring JsonText(const std::string& s, size_t& p) {   // p at the opening quote; moves past the closing one
+    std::string o;
+    std::wstring r;
+    auto flush = [&] { r += FromUtf8(o); o.clear(); };
+    for (p++; p < s.size() && s[p] != '"'; p++) {
+        if (s[p] != '\\' || p + 1 >= s.size()) { o += s[p]; continue; }
+        const char c = s[++p];
+        if (c == 'u' && p + 4 < s.size()) { flush(); r += (wchar_t)strtoul(s.substr(p + 1, 4).c_str(), nullptr, 16); p += 4; }
+        else o += c == 'n' || c == 't' || c == 'r' ? ' ' : c;
+    }
+    if (p < s.size()) p++;
+    flush();
+    return r;
+}
+std::wstring JsonString(const std::string& s, const char* key) {
+    size_t p = JsonValue(s, key);
+    return p != std::string::npos && s[p] == '"' ? JsonText(s, p) : std::wstring();
+}
+double JsonNumber(const std::string& s, const char* key) {
+    const size_t p = JsonValue(s, key);
+    return p != std::string::npos && (isdigit((unsigned char)s[p]) || s[p] == '-') ? strtod(s.c_str() + p, nullptr) : -1;
+}
+std::vector<std::wstring> JsonList(const std::string& s, const char* key) {
+    std::vector<std::wstring> v;
+    size_t p = JsonValue(s, key);
+    if (p == std::string::npos || s[p] != '[') return v;
+    for (p++; p < s.size() && s[p] != ']';) { if (s[p] == '"') v.push_back(JsonText(s, p)); else p++; }
+    return v;
+}
+
 }  // namespace
+
+std::vector<AiJob> AiJobs() {
+    std::lock_guard<std::mutex> l(Reg().m);
+    return { Reg().jobs.rbegin(), Reg().jobs.rend() };
+}
+bool AiJobFor(const std::wstring& clip, AiJob& job) {
+    std::lock_guard<std::mutex> l(Reg().m);
+    for (auto it = Reg().jobs.rbegin(); it != Reg().jobs.rend(); ++it)
+        if (!_wcsicmp(it->clip.c_str(), clip.c_str())) { job = *it; return true; }
+    return false;
+}
+bool AiJobById(int id, AiJob& job) {
+    std::lock_guard<std::mutex> l(Reg().m);
+    for (auto& j : Reg().jobs) if (j.id == id) { job = j; return true; }
+    return false;
+}
+int AiRunningCount() {
+    std::lock_guard<std::mutex> l(Reg().m);
+    return (int)std::count_if(Reg().jobs.begin(), Reg().jobs.end(), [](const AiJob& j) { return j.Running(); });
+}
+bool CancelAiJob(int id) {
+    bool stopped = false;
+    Change(id, [&](AiJob& j) {   // holds the lock, so the process handle is still ours
+        auto it = Reg().procs.find(id);
+        if (j.stage > AiStage::Asking || it == Reg().procs.end()) return;
+        TerminateJobObject(it->second, 1);
+        j.stage = AiStage::Cancelled;
+        stopped = true;
+    });
+    if (stopped) Log("AI Integration: job %d cancelled", id);
+    return stopped;
+}
+void MarkAiJobSeen(int id) {
+    std::lock_guard<std::mutex> l(Reg().m);
+    for (auto& j : Reg().jobs) if (j.id == id) j.seen = true;
+}
+float AiJobProgress(const AiJob& j) {
+    if (!j.Running()) return 1;
+    float p = j.percent / 100;
+    if (j.stage == AiStage::Asking) p += 0.46f * (1 - std::exp(-(float)(GetTickCount64() - j.stageAt) / 8000));   // no real figure: ease towards the next step
+    return std::clamp(p, 0.02f, 1.0f);
+}
+std::wstring AiCurrentPath(const std::wstring& clip) {
+    std::lock_guard<std::mutex> l(Reg().m);
+    std::wstring p = clip;
+    for (int i = 0; i < 16; i++) {
+        auto it = Reg().renamed.find(p);
+        if (it == Reg().renamed.end()) break;
+        p = it->second;
+    }
+    return p;
+}
+std::wstring AiProviderName(const std::wstring& p) { return p == L"gemini" ? L"Google Gemini" : p == L"ollama" ? L"Ollama" : L"OpenRouter"; }
+void SetAiNotify(HWND w, UINT msg) {
+    std::lock_guard<std::mutex> l(Reg().m);
+    Reg().notify = w;
+    Reg().msg = msg;
+}
+bool ReadAiInfo(const std::wstring& clip, AiInfo& a) {
+    a = {};
+    const size_t dot = clip.find_last_of(L'.');
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, (clip.substr(0, dot) + L".json").c_str(), L"rb") || !f) return false;
+    std::string s;
+    char buf[8192];
+    size_t n;
+    while (s.size() < (1 << 20) && (n = fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
+    fclose(f);
+    a.provider = JsonString(s, "provider");
+    a.event = JsonString(s, "event");
+    if (a.provider.empty() || a.event.empty()) return false;   // bookmarks only
+    a.game = JsonString(s, "game_name");
+    a.level = JsonString(s, "level_or_map");
+    a.summary = JsonString(s, "summary");
+    a.model = JsonString(s, "model");
+    a.titles = JsonList(s, "youtube_titles");
+    a.tags = JsonList(s, "tags");
+    a.highlight = JsonNumber(s, "highlight_sec");
+    a.seconds = JsonNumber(s, "ai_seconds");
+    a.cost = JsonNumber(s, "cost_usd");
+    a.tokens = (int)(std::max(0.0, JsonNumber(s, "tokens_in")) + std::max(0.0, JsonNumber(s, "tokens_out")));
+    return true;
+}
 
 std::wstring ProtectSecret(const std::wstring& plain) {
     if (plain.empty()) return {};
@@ -229,28 +438,61 @@ bool AiIntegrationWanted(const Config& cfg) {
     return hook.find(L"ai_worker.py") == std::wstring::npos;   // the old manual setup already runs it
 }
 
-void RunAiIntegration(const Config& cfg, const std::wstring& clip, bool recording) {
+void RunAiIntegration(const Config& cfg, const std::wstring& clip, bool recording, bool manual) {
+    int id;
+    {
+        AiReg& r = Reg();
+        std::lock_guard<std::mutex> l(r.m);
+        for (auto& j : r.jobs) if (j.Running() && j.clip == clip) return;   // already on it
+        AiJob j;
+        j.id = id = r.next++;
+        j.clip = j.origin = clip;
+        j.provider = cfg.ai_provider;
+        j.model = cfg.ai_model;
+        j.note = L"Starting";
+        j.started = j.stageAt = GetTickCount64();
+        j.recording = recording;
+        j.manual = manual;
+        r.jobs.push_back(j);
+        if (r.jobs.size() > 40 && !r.jobs.front().Running()) r.jobs.erase(r.jobs.begin());
+        if (r.notify) PostMessageW(r.notify, r.msg, id, 0);
+    }
     const std::wstring worker = AiWorkerPath();
-    if (worker.empty()) { Log("AI Integration: ai_worker.py is not next to Buffer.exe; skipped"); return; }
+    if (worker.empty()) { Fail(id, L"ai_worker.py is missing. Put it next to Buffer.exe"); return; }
     const std::wstring path = SearchPathList();
     const std::wstring python = FindPython(path);
-    if (python.empty()) { Log("AI Integration: Python 3 not found (Settings > AI Integration > Test AI Setup); skipped"); return; }
+    if (python.empty()) { Fail(id, L"Python 3 wasn't found. Run Test Setup in Settings"); return; }
     std::wstring key = UnprotectSecret(cfg.ai_key_dpapi);
-    if (key.empty() && cfg.ai_provider != L"ollama") { Log("AI Integration: no API key saved for %s; skipped", Narrow(cfg.ai_provider).c_str()); return; }
+    if (key.empty() && cfg.ai_provider != L"ollama") { Fail(id, L"No API key saved for " + AiProviderName(cfg.ai_provider) + L". Add it in Settings"); return; }
     std::wstring env = ChildEnv(cfg, key, path, FindOnPath(L"ffmpeg.exe", path), recording ? L"recording" : L"clip");
     Wipe(key);
     std::wstring cmd = python + L" -I \"" + worker + L"\" \"" + clip + L"\"";
     const std::wstring dir = ExeDir();
+    SECURITY_ATTRIBUTES sa{ sizeof sa, nullptr, TRUE };
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) { Wipe(env); Fail(id, L"Couldn't start the AI script"); return; }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     STARTUPINFOW si{ sizeof si };
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = si.hStdError = wr;
     PROCESS_INFORMATION pi{};
-    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
-                       CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_UNICODE_ENVIRONMENT, env.data(), dir.c_str(), &si, &pi)) {
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);   // no kill-on-close: the worker may outlive Buffer
+    const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+                                   CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, env.data(), dir.c_str(), &si, &pi);
+    const DWORD startError = ok ? 0 : GetLastError();
+    CloseHandle(wr);
+    if (ok) {
+        AssignProcessToJobObject(job, pi.hProcess);
+        { std::lock_guard<std::mutex> l(Reg().m); Reg().procs[id] = job; }
+        ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+        std::thread(ReadWorker, id, rd, pi.hProcess, job).detach();
         Log("AI Integration started (pid %lu, %s, %s%s) for %s", pi.dwProcessId, Narrow(cfg.ai_provider).c_str(),
             Narrow(cfg.ai_preset).c_str(), recording ? ", recording" : "", Narrow(clip).c_str());
     } else {
-        Log("AI Integration failed to start (error %lu)", GetLastError());
+        CloseHandle(rd);
+        CloseHandle(job);
+        Fail(id, L"Couldn't start the AI script (error " + std::to_wstring(startError) + L")");
     }
     Wipe(env);
 }

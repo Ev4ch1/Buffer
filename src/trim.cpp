@@ -592,7 +592,7 @@ std::wstring LayerKey(Trim* t) {
     for (int i = kMin; i <= kLastButton; i++) { swprintf_s(b, L"%.3f,%.3f;", t->hover[i].cur, t->press[i].cur); k += b; }
     swprintf_s(b, L"%d%d%d%d%.3f%06X|%d%d%d|", t->playing, t->busy, t->ready, t->statusError, t->progress, AccentRGB(t->cfg),
                t->sharing, t->shareProgress, t->shareCancel && *t->shareCancel);
-    k += b + t->youtubePath;
+    k += b + t->youtubePath + t->name;
     return k + b + t->status;
 }
 
@@ -1030,6 +1030,25 @@ LRESULT CALLBACK TrimProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 
 }  // namespace
 
+void TrimAiChanged(HWND w, const AiJob& j) {
+    Trim* t = T(w);
+    if (!t) return;
+    const bool renamed = j.clip != j.origin && !_wcsicmp(t->path.c_str(), j.origin.c_str());
+    if (renamed) {   // the player keeps its open file; everything else uses the new name from here on
+        t->path = j.clip;
+        t->name = BaseName(j.clip);
+        SetWindowTextW(w, (L"Quick Trim \x2014 " + t->name).c_str());
+    } else if (_wcsicmp(t->path.c_str(), j.clip.c_str())) return;   // another clip
+    if (j.stage == AiStage::Done) LoadSidecar(t);
+    if (!t->busy && !t->sharing) {
+        if (j.Running()) SetStatus(t, L"AI: " + j.note + L"\x2026");
+        else if (j.stage == AiStage::Done) SetStatus(t, j.title.empty() ? L"AI finished with this clip." : L"AI named this clip: " + j.title);
+        else if (j.stage == AiStage::Failed) SetStatus(t, L"AI couldn't name this clip: " + j.error + L".", true);
+        else SetStatus(t, L"AI naming stopped.");
+    }
+    InvalidateRect(w, nullptr, FALSE);
+}
+
 HWND OpenTrimWindow(HINSTANCE inst, const Config& cfg, const std::wstring& clip, void (*onClosed)(), TrimAction action) {
     static bool registered = false;
     if (!registered) {
@@ -1095,7 +1114,8 @@ HWND OpenTrimWindow(HINSTANCE inst, const Config& cfg, const std::wstring& clip,
         GetSystemTimeAsFileTime(&now);
         const bool fresh = GetFileAttributesExW(clip.c_str(), GetFileExInfoStandard, &fa) &&
                            (((uint64_t)now.dwHighDateTime << 32 | now.dwLowDateTime) - ((uint64_t)fa.ftLastWriteTime.dwHighDateTime << 32 | fa.ftLastWriteTime.dwLowDateTime)) < 300ull * kHnsPerSec;
-        if (cfg.ai_enabled && fresh && (t->markers.highlight < 0 || t->youtubePath.empty())) SetTimer(w, kSidecarTimer, 2000, nullptr);
+        AiJob running;
+        if (((cfg.ai_enabled && fresh) || (AiJobFor(clip, running) && running.Running())) && (t->markers.highlight < 0 || t->youtubePath.empty())) SetTimer(w, kSidecarTimer, 2000, nullptr);
     }
     ShowWindow(w, SW_SHOW);
     SetForegroundWindow(w);

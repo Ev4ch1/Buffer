@@ -1,5 +1,5 @@
 // Buffer - headless GPU replay buffer daemon for Windows (internal class name: ReplayBuffer).
-constexpr wchar_t kBufferVersion[] = L"1.0.0";
+constexpr wchar_t kBufferVersion[] = L"1.0.1";
 #pragma once
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -287,8 +287,37 @@ std::wstring ProtectSecret(const std::wstring& plain);      // DPAPI (this Windo
 std::wstring UnprotectSecret(const std::wstring& b64);
 std::wstring AiWorkerPath();                                // ai_worker.py next to Buffer.exe ("" if missing)
 bool AiIntegrationWanted(const Config& cfg);                // enabled, and on_clip_saved_cmd doesn't already run the worker
-// Fire-and-forget, below-normal priority. recording = a Normal Recording (chapters when enabled).
-void RunAiIntegration(const Config& cfg, const std::wstring& clip, bool recording = false);
+// Below-normal priority. recording = a Normal Recording (chapters when enabled); manual = started from the
+// gallery. Every run is a job that the gallery, Quick Trim and the popup follow live (any thread).
+void RunAiIntegration(const Config& cfg, const std::wstring& clip, bool recording = false, bool manual = false);
+enum class AiStage { Starting, Frames, Asking, Writing, Renaming, Done, Failed, Cancelled };
+struct AiJob {
+    int id = 0;
+    std::wstring clip, origin;                 // the file now, and when the job started (the AI renames it)
+    std::wstring provider, model, note, title, error;   // note = the current step in words
+    AiStage stage = AiStage::Starting;
+    float percent = 0;
+    ULONGLONG started = 0, stageAt = 0, ended = 0;      // GetTickCount64
+    bool recording = false, manual = false, seen = false;
+    bool Running() const { return stage < AiStage::Done; }
+};
+std::vector<AiJob> AiJobs();                                // this session's, newest first
+bool AiJobFor(const std::wstring& clip, AiJob& job);        // the newest job for that clip
+bool AiJobById(int id, AiJob& job);
+int AiRunningCount();
+bool CancelAiJob(int id);                                   // only until the answer is being written
+void MarkAiJobSeen(int id);
+float AiJobProgress(const AiJob& j);                        // 0..1, eases along while waiting for the provider
+std::wstring AiCurrentPath(const std::wstring& clip);       // follows renames made this session
+std::wstring AiProviderName(const std::wstring& provider);
+void SetAiNotify(HWND w, UINT msg);                         // posted on every change: wParam = job id, lParam = 1 when it ended
+struct AiInfo {                                             // what ai_worker.py saved in <clip>.json
+    std::wstring game, level, event, summary, model, provider;
+    std::vector<std::wstring> titles, tags;
+    double highlight = -1, seconds = -1, cost = -1;
+    int tokens = 0;
+};
+bool ReadAiInfo(const std::wstring& clip, AiInfo& info);
 struct AiTestResult {
     bool worker = false, python = false, ffmpeg = false, provider = false;
     std::wstring pythonInfo, ffmpegInfo, providerInfo;
@@ -336,6 +365,8 @@ struct GalleryHooks {
     void (*openClip)(const std::wstring&) = nullptr;       // Quick Trim
     void (*discordClip)(const std::wstring&) = nullptr;    // Quick Trim, then Copy for Discord (<=20 MB)
     void (*shareClip)(const std::wstring&) = nullptr;      // Quick Trim, then Share Full Quality (Link) (asks first)
+    void (*runAi)(const std::wstring&, bool recording) = nullptr;
+    void (*aiSettings)() = nullptr;
     void (*closed)() = nullptr;
 };
 HWND OpenGallery(HINSTANCE inst, const GalleryHooks& hooks);
@@ -384,5 +415,7 @@ bool TranscodeToFit(const std::wstring& in, const std::wstring& out, int64_t sta
 // Quick Trim window (trim.cpp). One at a time; destroyed completely on close.
 enum class TrimAction { None, CopyForDiscord, ShareLink };   // started as soon as the clip has loaded
 HWND OpenTrimWindow(HINSTANCE inst, const Config& cfg, const std::wstring& clip, void (*onClosed)(), TrimAction action = TrimAction::None);
+void TrimAiChanged(HWND trim, const AiJob& job);             // shows the job's progress and follows its rename
+void ShowSettingsPage(HWND settings, int page);
 // Thread-safe: asks the main thread to open a clip in the Quick Trim window (main.cpp).
 void RequestOpenClip(const std::wstring& path);

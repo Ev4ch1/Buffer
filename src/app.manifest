@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!-- Buffer.exe: crisp on scaled displays (Per-Monitor V2), Windows 10/11, per-user (no admin). -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity type="win32" name="Buffer" version="1.0.0.0" processorArchitecture="amd64"/>
+  <assemblyIdentity type="win32" name="Buffer" version="1.0.1.0" processorArchitecture="amd64"/>
   <description>Buffer - replay buffer and recorder</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
