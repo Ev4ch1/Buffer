@@ -1,0 +1,84 @@
+# ---- Personal data: never commit
+# Your settings (paths, hotkeys, hook commands) and anything that could hold a key
+config.json
+config.*.json
+*.env
+.env*
+*.key
+*.pem
+*.pfx
+*.p12
+secrets*.json
+*.secret
+# Logs (buffer.log, ai_worker.log, ...) contain local paths
+*.log
+# Clips, recordings, trims and the AI sidecar's per-clip sidecar files
+*.mp4
+*.m4a
+*.jpg
+Replays/
+# AI Integration / bookmark sidecars written next to clips
+Replay_*.json
+Rec_*.json
+*_youtube.txt
+*_chapters.txt
+*_notes.md
+!/RELEASE_NOTES.md
+# Personal images and retired assets (the logo is procedural: src/ton618.h -> assets/ton618.ico, committed)
+/gd_icon.png
+/icon (2).png
+old_assets/
+
+# ---- Build output
+*.exe
+*.zip
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.res
+*.idb
+*.ipdb
+*.iobj
+build/
+dist/
+/press-kit/
+x64/
+Debug/
+Release/
+
+# ---- Editors / tools
+.vs/
+.vscode/
+*.user
+*.suo
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# ---- Local test / scratch artifacts
+scratch*/
+scratchpad/
+tmp/
+temp/
+out/
+*_test.*
+*.bak
+*.backup*
+*.tmp
+*.dmp
+*.swp
+~$*
+cache/
+.cache/
+# Local test screenshots
+shots/
+screenshots/
+
+# ---- OS
+Thumbs.db
+desktop.ini
+.DS_Store
